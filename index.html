@@ -130,6 +130,7 @@
     import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
     import { FontLoader } from "three/addons/loaders/FontLoader.js";
     import { TextGeometry } from "three/addons/geometries/TextGeometry.js";
+    import { mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
 
     // 장면 생성
     const scene = new THREE.Scene();
@@ -158,6 +159,8 @@
     const gameContainer = document.getElementById("game-container");
     const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     gameContainer.appendChild(renderer.domElement);
 
     // ── 로딩(인트로) 화면: "Hello World!!!" 를 한 글자씩 3D로 보여주다가
@@ -371,6 +374,7 @@
     const groundMaterial = new THREE.MeshStandardMaterial({ map: checkerTexture });
     const ground = new THREE.Mesh(groundGeometry, groundMaterial);
     ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
     scene.add(ground);
 
     // 지면 클릭 시 초록색 스피어를 잠깐 표시했다가 사라지게 하는 클릭 마커
@@ -497,6 +501,25 @@
     const directionalLight = new THREE.DirectionalLight(0xffffff, 1);
     directionalLight.position.set(5, 10, 7);
     scene.add(directionalLight);
+
+    // 캐릭터 발밑 그림자. 그림자 범위는 캐릭터 주변만 계산하고, 캐릭터가 움직이면
+    // 같은 방향을 유지한 채 조명도 따라가게 해서(updateSunLight) 맵 어디서든 그림자가 생긴다.
+    const sunOffset = directionalLight.position.clone();
+    directionalLight.castShadow = true;
+    directionalLight.shadow.mapSize.set(1024, 1024);
+    directionalLight.shadow.camera.left = -4;
+    directionalLight.shadow.camera.right = 4;
+    directionalLight.shadow.camera.top = 4;
+    directionalLight.shadow.camera.bottom = -4;
+    directionalLight.shadow.camera.near = 1;
+    directionalLight.shadow.camera.far = 30;
+    directionalLight.shadow.normalBias = 0.02;
+    scene.add(directionalLight.target);
+
+    function updateSunLight() {
+      directionalLight.position.copy(controllable.position).add(sunOffset);
+      directionalLight.target.position.copy(controllable.position);
+    }
 
     // ch_02.fbx가 아직 없을 때 (0,0,0) 위치를 표시해주는 임시 박스
     const placeholderBox = new THREE.Mesh(
@@ -829,11 +852,12 @@
       );
     }
 
-    // ── 코드로 만드는 사람 캐릭터 ──────────────────────────────────
-    // 외부 fbx 없이 뼈대(Bone)와 몸 파츠(캡슐/구/박스)를 직접 만들고,
-    // idle / 앞 / 뒤 / 왼쪽 / 오른쪽 걷기 애니메이션도 키프레임으로 생성한다.
-    // 정면은 +Z 방향(다른 캐릭터와 같은 기준), 발바닥이 y=0, 키는 약 1.8.
-    const HUMAN_HIPS_HEIGHT = 0.95;
+    // ── 코드로 만드는 사람 캐릭터 (8등신 성인 남성) ─────────────────
+    // 외부 fbx 없이 뼈대(Bone)와 몸 파츠를 직접 만들고, idle / 앞 / 뒤 / 왼쪽 /
+    // 오른쪽 걷기 애니메이션도 키프레임으로 생성한다.
+    // 정면은 +Z 방향(다른 캐릭터와 같은 기준), 발바닥이 y=0, 키는 약 1.83.
+    // 8등신 비율: 머리 길이(약 0.23) × 8 = 키. 턱 1.6 / 가슴 1.37 / 골반 0.92 / 무릎 0.48.
+    const HUMAN_HIPS_HEIGHT = 0.98;
     const HUMAN_BONE_NAMES = [
       "hips", "spine", "chest", "neck", "head",
       "leftUpperArm", "leftLowerArm", "leftHand",
@@ -842,13 +866,95 @@
       "rightUpperLeg", "rightLowerLeg", "rightFoot",
     ];
 
+    // [반지름, y] 단면 목록을 Y축으로 회전시켜 팔다리/몸통처럼 굵기가 변하는 형태를 만든다.
+    function latheFromProfile(profile, segments = 24) {
+      const points = profile
+        .slice()
+        .sort((a, b) => a[1] - b[1])
+        .map(([radius, y]) => new THREE.Vector2(radius, y));
+      return new THREE.LatheGeometry(points, segments);
+    }
+
+    // 머리 모양: 단위 구의 점(ux, uy, uz)을 실제 머리 형태로 옮긴다.
+    // 아래로 갈수록 턱이 좁아지고, 얼굴 앞면은 평평하게, 뒤통수는 더 둥글고 크게.
+    const HEAD_CENTER_Y = 0.112; // head 본 기준 머리 중심 높이 (턱 ≈ 0, 정수리 ≈ 0.228)
+    const HEAD_HALF_HEIGHT = 0.116;
+
+    function headShape(ux, uy, uz) {
+      const jaw = THREE.MathUtils.smoothstep(-uy, -0.1, 1); // 광대 아래 0 → 턱끝 1
+      const halfWidth = 0.088 * (1 - 0.36 * jaw);
+      let z;
+      if (uz >= 0) {
+        const faceFront = 0.1 * Math.pow(uz, 0.55); // 얼굴 앞면을 평평하게
+        const chinForward = 0.012 * jaw * THREE.MathUtils.smoothstep(uz, 0, 0.4);
+        z = faceFront + chinForward;
+      } else {
+        z = uz * 0.108 * (1 - 0.5 * jaw); // 뒤통수는 크게, 턱 아래 뒤쪽은 목 쪽으로 쏙 들어가게
+      }
+      return [ux * halfWidth, uy * HEAD_HALF_HEIGHT, z];
+    }
+
+    // 이음새 없는 한 덩어리 머리 메시. capThetaLength를 줄이면 위쪽만 남겨 머리카락으로 쓴다.
+    function createHeadGeometry(scale = 1, capThetaLength = Math.PI) {
+      let geometry = new THREE.SphereGeometry(1, 48, 36, 0, Math.PI * 2, 0, capThetaLength);
+      const position = geometry.attributes.position;
+      const v = new THREE.Vector3();
+      for (let i = 0; i < position.count; i++) {
+        v.fromBufferAttribute(position, i);
+        const [x, y, z] = headShape(v.x, v.y, v.z);
+        position.setXYZ(i, x * scale, y * scale, z * scale);
+      }
+      // 구의 경도 이음새 정점을 합쳐야 매끈하게 음영이 이어진다
+      geometry.deleteAttribute("uv");
+      geometry.deleteAttribute("normal");
+      geometry = mergeVertices(geometry);
+      geometry.computeVertexNormals();
+      return geometry;
+    }
+
+    // 짧은 머리카락: 머리 모양보다 살짝 크게 감싸고, 헤어라인(앞 이마 / 옆 귀 위 / 뒤 목덜미)
+    // 아래쪽 정점은 머리 속으로 집어넣어 보이지 않게 한다. 경계가 피부 속에 숨어서 깔끔하다.
+    function createHairGeometry() {
+      let geometry = new THREE.SphereGeometry(1, 48, 36);
+      const position = geometry.attributes.position;
+      const v = new THREE.Vector3();
+      for (let i = 0; i < position.count; i++) {
+        v.fromBufferAttribute(position, i);
+        const hairline = v.z < 0
+          ? THREE.MathUtils.lerp(0.1, -0.4, -v.z) // 옆(귀 위) → 뒤(목덜미)
+          : THREE.MathUtils.lerp(0.1, 0.5, Math.pow(v.z, 0.7)); // 옆 → 앞(이마)
+        const onHair = THREE.MathUtils.smoothstep(v.y, hairline - 0.06, hairline);
+        const scale = THREE.MathUtils.lerp(0.9, 1.055, onHair);
+        const [x, y, z] = headShape(v.x, v.y, v.z);
+        position.setXYZ(i, x * scale, y * scale, z * scale);
+      }
+      geometry.deleteAttribute("uv");
+      geometry.deleteAttribute("normal");
+      geometry = mergeVertices(geometry);
+      geometry.computeVertexNormals();
+      return geometry;
+    }
+
+    // head 본 기준 (x, y) 위치에서 얼굴 앞면의 z값 (눈/코/입을 표면에 붙이는 데 사용)
+    function headSurfaceZ(x, y) {
+      const uy = (y - HEAD_CENTER_Y) / HEAD_HALF_HEIGHT;
+      const jaw = THREE.MathUtils.smoothstep(-uy, -0.1, 1);
+      const ux = x / (0.088 * (1 - 0.36 * jaw));
+      const uz = Math.sqrt(Math.max(0, 1 - ux * ux - uy * uy));
+      return headShape(ux, uy, uz)[2];
+    }
+
     function createHumanCharacter() {
-      const skin = new THREE.MeshStandardMaterial({ color: 0xf1c7a0, roughness: 0.8 });
-      const shirt = new THREE.MeshStandardMaterial({ color: 0x3a6ea5, roughness: 0.8 });
-      const pants = new THREE.MeshStandardMaterial({ color: 0x2f3a4a, roughness: 0.9 });
-      const shoes = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.7 });
-      const hair = new THREE.MeshStandardMaterial({ color: 0x3b2a20, roughness: 0.9 });
-      const eye = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.4 });
+      const skin = new THREE.MeshStandardMaterial({ color: 0xd9a07c, roughness: 0.62 });
+      const shirt = new THREE.MeshStandardMaterial({ color: 0x2b2f36, roughness: 0.9 });
+      const jeans = new THREE.MeshStandardMaterial({ color: 0x34506e, roughness: 0.85 });
+      const belt = new THREE.MeshStandardMaterial({ color: 0x3a2618, roughness: 0.6 });
+      const shoe = new THREE.MeshStandardMaterial({ color: 0x1b1b1d, roughness: 0.55 });
+      const sole = new THREE.MeshStandardMaterial({ color: 0xe8e6e0, roughness: 0.8 });
+      const hair = new THREE.MeshStandardMaterial({ color: 0x1e1612, roughness: 0.75 });
+      const sclera = new THREE.MeshStandardMaterial({ color: 0xf2efe8, roughness: 0.3 });
+      const iris = new THREE.MeshStandardMaterial({ color: 0x3a2618, roughness: 0.3 });
+      const lip = new THREE.MeshStandardMaterial({ color: 0xb87a68, roughness: 0.6 });
 
       const bones = {};
       function addBone(name, parent, x, y, z) {
@@ -863,6 +969,7 @@
         const mesh = new THREE.Mesh(geometry, material);
         mesh.position.set(x, y, z);
         mesh.scale.set(sx, sy, sz);
+        mesh.castShadow = true;
         bone.add(mesh);
         return mesh;
       }
@@ -870,42 +977,110 @@
       const root = new THREE.Group();
       root.name = "humanCharacter";
 
-      // 몸통 / 머리
+      // 골반(청바지) + 벨트
       const hips = addBone("hips", root, 0, HUMAN_HIPS_HEIGHT, 0);
-      addPart(hips, new THREE.BoxGeometry(0.32, 0.16, 0.2), pants, 0, 0, 0);
-      const spine = addBone("spine", hips, 0, 0.1, 0);
-      addPart(spine, new THREE.CapsuleGeometry(0.15, 0.1, 6, 16), shirt, 0, 0.1, 0, 1.1, 0.7, 0.75);
-      const chest = addBone("chest", spine, 0, 0.2, 0);
-      addPart(chest, new THREE.CapsuleGeometry(0.17, 0.14, 6, 16), shirt, 0, 0.13, 0, 1.15, 0.6, 0.75);
-      const neck = addBone("neck", chest, 0, 0.28, 0);
-      addPart(neck, new THREE.CylinderGeometry(0.055, 0.06, 0.1, 12), skin, 0, 0.04, 0);
-      const head = addBone("head", neck, 0, 0.08, 0);
-      addPart(head, new THREE.SphereGeometry(0.12, 24, 16), skin, 0, 0.11, 0, 0.95, 1.05, 1);
-      addPart(head, new THREE.SphereGeometry(0.128, 24, 16, 0, Math.PI * 2, 0, Math.PI * 0.55), hair, 0, 0.125, -0.008);
-      addPart(head, new THREE.SphereGeometry(0.017, 10, 8), eye, 0.042, 0.125, 0.105);
-      addPart(head, new THREE.SphereGeometry(0.017, 10, 8), eye, -0.042, 0.125, 0.105);
-      addPart(head, new THREE.SphereGeometry(0.018, 10, 8), skin, 0, 0.095, 0.118);
+      addPart(hips, latheFromProfile([
+        [0, -0.13], [0.1, -0.115], [0.15, -0.07], [0.165, -0.02], [0.16, 0.04], [0.15, 0.07], [0.12, 0.095], [0, 0.105],
+      ]), jeans, 0, 0, 0, 1, 1, 0.7);
+      addPart(hips, new THREE.CylinderGeometry(0.159, 0.159, 0.03, 32, 1, true), belt, 0, 0.055, 0, 1, 1, 0.72);
 
-      // 팔 (캐릭터 기준 왼쪽 = +X)
+      // 배 / 가슴 (티셔츠). 위로 갈수록 넓어지는 역삼각형 상체.
+      // 두 조각이 서로의 안쪽으로 겹쳐 들어가게 만들어서 이음새 턱이 보이지 않게 한다.
+      const spine = addBone("spine", hips, 0, 0.1, 0);
+      addPart(spine, latheFromProfile([
+        // 맨 아래는 닫지 않은 티셔츠 밑단 (닫으면 골반이 비틀릴 때 바닥면이 삐져나온다)
+        [0.154, -0.035], [0.143, 0.02], [0.138, 0.08], [0.143, 0.15], [0.148, 0.2], [0.13, 0.25], [0, 0.27],
+      ]), shirt, 0, 0, 0, 1, 1, 0.7);
+      const chest = addBone("chest", spine, 0, 0.2, 0);
+      addPart(chest, latheFromProfile([
+        [0, -0.1], [0.11, -0.09], [0.145, -0.05], [0.158, 0], [0.168, 0.08], [0.172, 0.14], [0.172, 0.18],
+        [0.15, 0.225], [0.1, 0.258], [0.065, 0.272], [0, 0.28],
+      ]), shirt, 0, 0, 0, 1, 1, 0.66);
+
+      // 목 (목 아래쪽은 승모근처럼 어깨로 퍼진다)
+      const neck = addBone("neck", chest, 0, 0.25, 0);
+      addPart(neck, new THREE.CylinderGeometry(0.052, 0.068, 0.12, 20), skin, 0, 0.035, -0.016, 1, 1, 0.92);
+
+      // 머리: 한 덩어리로 조각한 머리 + 코 + 눈 + 눈썹 + 입술 + 귀 + 짧은 머리카락
+      const head = addBone("head", neck, 0, 0.08, 0);
+      addPart(head, createHeadGeometry(), skin, 0, HEAD_CENTER_Y, 0);
+      for (const s of [1, -1]) {
+        const eyeX = 0.031 * s;
+        const eyeZ = headSurfaceZ(eyeX, 0.122) - 0.006;
+        addPart(head, new THREE.SphereGeometry(0.011, 16, 12), sclera, eyeX, 0.122, eyeZ);
+        addPart(head, new THREE.SphereGeometry(0.0068, 12, 10), iris, eyeX, 0.122, eyeZ + 0.0076);
+        // 윗눈꺼풀: 눈알 위쪽 절반을 피부로 덮어서 눈이 동그랗게 튀어나와 보이지 않게 한다
+        const lid = addPart(head, new THREE.SphereGeometry(0.0118, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.42), skin, eyeX, 0.122, eyeZ);
+        lid.rotation.x = 0.35;
+        const brow = addPart(head, new THREE.BoxGeometry(0.034, 0.006, 0.012), hair, 0.034 * s, 0.142, headSurfaceZ(0.034 * s, 0.142) + 0.001);
+        brow.rotation.z = -0.12 * s;
+        addPart(head, new THREE.SphereGeometry(0.009, 10, 8), skin, 0.011 * s, 0.079, headSurfaceZ(0.011 * s, 0.079) + 0.006);
+        addPart(head, new THREE.SphereGeometry(0.028, 16, 12), skin, 0.088 * s, 0.11, -0.008, 0.35, 1, 0.7);
+      }
+      addPart(head, new THREE.SphereGeometry(0.012, 12, 10), skin, 0, 0.104, headSurfaceZ(0, 0.104) + 0.003, 0.8, 2.2, 1);
+      addPart(head, new THREE.SphereGeometry(0.012, 12, 10), skin, 0, 0.083, headSurfaceZ(0, 0.083) + 0.01);
+      addPart(head, new THREE.SphereGeometry(0.016, 14, 10), lip, 0, 0.056, headSurfaceZ(0, 0.056), 1.35, 0.28, 0.5);
+      addPart(head, new THREE.SphereGeometry(0.016, 14, 10), lip, 0, 0.048, headSurfaceZ(0, 0.048), 1.2, 0.32, 0.5);
+      addPart(head, createHairGeometry(), hair, 0, HEAD_CENTER_Y + 0.002, -0.002);
+
+      // 팔 (캐릭터 기준 왼쪽 = +X). 반팔 티셔츠 소매 + 팔 근육 굴곡 + 손가락.
       for (const side of ["left", "right"]) {
         const s = side === "left" ? 1 : -1;
-        const upperArm = addBone(`${side}UpperArm`, chest, 0.23 * s, 0.24, 0);
-        addPart(upperArm, new THREE.CapsuleGeometry(0.055, 0.2, 6, 12), shirt, 0, -0.13, 0);
-        const lowerArm = addBone(`${side}LowerArm`, upperArm, 0, -0.28, 0);
-        addPart(lowerArm, new THREE.CapsuleGeometry(0.045, 0.18, 6, 12), skin, 0, -0.12, 0);
-        const hand = addBone(`${side}Hand`, lowerArm, 0, -0.25, 0);
-        addPart(hand, new THREE.SphereGeometry(0.05, 12, 10), skin, 0, -0.05, 0, 0.8, 1.2, 0.6);
+        const upperArm = addBone(`${side}UpperArm`, chest, 0.175 * s, 0.17, 0);
+        addPart(upperArm, latheFromProfile([
+          [0, 0.03], [0.045, 0.02], [0.055, -0.02], [0.057, -0.08], [0.058, -0.13], [0.05, -0.21],
+          [0.042, -0.27], [0.04, -0.3], [0.03, -0.325], [0, -0.335],
+        ]), skin, 0, 0, 0);
+        addPart(upperArm, latheFromProfile([
+          [0, 0.05], [0.035, 0.045], [0.055, 0.03], [0.063, 0.0], [0.063, -0.05], [0.06, -0.11],
+          [0.058, -0.15],
+        ]), shirt, 0, 0, 0);
+
+        const lowerArm = addBone(`${side}LowerArm`, upperArm, 0, -0.31, 0);
+        addPart(lowerArm, new THREE.SphereGeometry(0.042, 16, 12), skin, 0, 0, 0);
+        addPart(lowerArm, latheFromProfile([
+          [0, 0.035], [0.03, 0.03], [0.04, 0.015], [0.046, -0.02], [0.047, -0.06], [0.042, -0.12],
+          [0.033, -0.21], [0.028, -0.26], [0.024, -0.28], [0, -0.29],
+        ]), skin, 0, 0, 0, 1, 1, 0.82);
+
+        // 손: 손바닥은 몸 쪽(안쪽)을 보고, 손가락은 살짝 말려 있다.
+        const hand = addBone(`${side}Hand`, lowerArm, 0, -0.27, 0);
+        addPart(hand, new THREE.SphereGeometry(0.05, 16, 12), skin, 0, -0.045, 0.005, 0.32, 1, 0.85);
+        const fingers = [
+          [0.028, 0.05],
+          [0.009, 0.056],
+          [-0.01, 0.053],
+          [-0.027, 0.045],
+        ];
+        for (const [z, length] of fingers) {
+          const finger = addPart(hand, new THREE.CapsuleGeometry(0.0085, length, 4, 8), skin, -0.004 * s, -0.1 - length / 2 + 0.03, z);
+          finger.rotation.z = -0.25 * s;
+        }
+        const thumb = addPart(hand, new THREE.CapsuleGeometry(0.01, 0.04, 4, 8), skin, -0.012 * s, -0.04, 0.04);
+        thumb.rotation.x = -0.6;
+        thumb.rotation.z = -0.3 * s;
       }
 
-      // 다리
+      // 다리 (청바지 + 운동화). 허벅지/종아리 굴곡, 무릎 관절은 구로 메워 틈이 없게 한다.
       for (const side of ["left", "right"]) {
         const s = side === "left" ? 1 : -1;
-        const upperLeg = addBone(`${side}UpperLeg`, hips, 0.1 * s, -0.05, 0);
-        addPart(upperLeg, new THREE.CapsuleGeometry(0.075, 0.25, 6, 12), pants, 0, -0.2, 0);
-        const lowerLeg = addBone(`${side}LowerLeg`, upperLeg, 0, -0.42, 0);
-        addPart(lowerLeg, new THREE.CapsuleGeometry(0.06, 0.26, 6, 12), pants, 0, -0.2, 0);
-        const foot = addBone(`${side}Foot`, lowerLeg, 0, -0.42, 0);
-        addPart(foot, new THREE.BoxGeometry(0.1, 0.07, 0.22), shoes, 0, -0.025, 0.05);
+        const upperLeg = addBone(`${side}UpperLeg`, hips, 0.092 * s, -0.07, 0);
+        addPart(upperLeg, latheFromProfile([
+          [0, 0.05], [0.07, 0.04], [0.088, 0], [0.09, -0.05], [0.085, -0.15], [0.075, -0.27],
+          [0.062, -0.38], [0.056, -0.43], [0.05, -0.455], [0, -0.465],
+        ]), jeans, 0, 0, 0, 1, 1, 0.95);
+
+        const lowerLeg = addBone(`${side}LowerLeg`, upperLeg, 0, -0.43, 0);
+        addPart(lowerLeg, new THREE.SphereGeometry(0.055, 16, 12), jeans, 0, 0, 0);
+        addPart(lowerLeg, latheFromProfile([
+          [0, 0.03], [0.05, 0.02], [0.056, -0.03], [0.06, -0.1], [0.057, -0.16], [0.047, -0.26],
+          [0.042, -0.36], [0.044, -0.41], [0, -0.42],
+        ]), jeans, 0, 0, -0.004);
+
+        const foot = addBone(`${side}Foot`, lowerLeg, 0, -0.41, 0);
+        const shoeUpper = addPart(foot, new THREE.CapsuleGeometry(0.046, 0.17, 6, 16), shoe, 0, -0.03, 0.045, 1.05, 1, 0.72);
+        shoeUpper.rotation.x = Math.PI / 2; // 캡슐을 앞뒤(Z) 방향으로 눕힌다
+        addPart(foot, new THREE.BoxGeometry(0.095, 0.014, 0.27), sole, 0, -0.068, 0.045);
       }
 
       return { root, bones };
@@ -914,14 +1089,26 @@
     // 기본 자세: 팔은 살짝 벌리고 팔꿈치/무릎은 살짝 굽힌다. 값은 [x, y, z] 오일러(라디안).
     function humanBasePose() {
       return {
-        leftUpperArm: [0, 0, 0.1],
-        rightUpperArm: [0, 0, -0.1],
-        leftLowerArm: [-0.15, 0, 0],
-        rightLowerArm: [-0.15, 0, 0],
-        leftLowerLeg: [0.05, 0, 0],
-        rightLowerLeg: [0.05, 0, 0],
+        leftUpperArm: [0.03, 0, 0.07],
+        rightUpperArm: [0.03, 0, -0.07],
+        leftLowerArm: [-0.12, 0, 0],
+        rightLowerArm: [-0.12, 0, 0],
+        leftLowerLeg: [0.03, 0, 0],
+        rightLowerLeg: [0.03, 0, 0],
+        leftFoot: [-0.03, 0, 0],
+        rightFoot: [-0.03, 0, 0],
         hipsY: HUMAN_HIPS_HEIGHT,
       };
+    }
+
+    // 발바닥이 대체로 땅과 평행하게 유지되도록 허벅지+종아리 각도를 발목에서 상쇄한다.
+    function flattenFeet(pose) {
+      for (const side of ["left", "right"]) {
+        const upper = pose[`${side}UpperLeg`] || [0, 0, 0];
+        const lower = pose[`${side}LowerLeg`] || [0, 0, 0];
+        pose[`${side}Foot`] = [-(upper[0] + lower[0]) * 0.85, 0, -upper[2]];
+      }
+      return pose;
     }
 
     // 좌우 대칭 포즈 만들기 (왼쪽 걷기 → 오른쪽 걷기)
@@ -967,41 +1154,47 @@
       return new THREE.AnimationClip(name, duration, tracks);
     }
 
+    // 가만히 서 있기: 숨쉬기, 체중 이동, 고개를 천천히 둘러보기.
     function humanIdlePose(t) {
       const p = t * Math.PI * 2;
       const pose = humanBasePose();
-      pose.spine = [0.02 * Math.sin(p), 0, 0];
-      pose.chest = [0.02 * Math.sin(p), 0, 0];
-      pose.head = [0, 0.08 * Math.sin(p), 0];
-      pose.leftUpperArm = [0, 0, 0.1 + 0.03 * Math.sin(p)];
-      pose.rightUpperArm = [0, 0, -0.1 - 0.03 * Math.sin(p)];
-      pose.hipsY = HUMAN_HIPS_HEIGHT + 0.006 * Math.sin(p * 2);
-      return pose;
+      pose.spine = [0.015 * Math.sin(p), 0, 0];
+      pose.chest = [0.015 * Math.sin(p * 2), 0, 0];
+      pose.hips = [0, 0, 0.015 * Math.sin(p)];
+      pose.head = [0.02 * Math.sin(p * 2), 0.12 * Math.sin(p), 0];
+      pose.leftUpperArm = [0.03, 0, 0.07 + 0.015 * Math.sin(p * 2)];
+      pose.rightUpperArm = [0.03, 0, -0.07 - 0.015 * Math.sin(p * 2)];
+      pose.hipsY = HUMAN_HIPS_HEIGHT - 0.004 * (1 - Math.cos(p * 2));
+      return flattenFeet(pose);
     }
 
-    // 앞으로 걷기: 다리와 팔을 반대로 흔들고, 앞으로 나가는 다리의 무릎을 굽힌다.
+    // 앞으로 걷기: 다리와 팔을 반대로 흔들고, 앞으로 나가는 다리의 무릎을 굽히고,
+    // 골반과 어깨는 서로 반대로 살짝 비튼다.
     function humanWalkForwardPose(t) {
       const p = t * Math.PI * 2;
       const s = Math.sin(p);
       const c = Math.cos(p);
       const pose = humanBasePose();
-      pose.leftUpperLeg = [-0.45 * s, 0, 0];
-      pose.rightUpperLeg = [0.45 * s, 0, 0];
-      pose.leftLowerLeg = [0.1 + 0.7 * Math.max(0, c), 0, 0];
-      pose.rightLowerLeg = [0.1 + 0.7 * Math.max(0, -c), 0, 0];
-      pose.leftUpperArm = [0.4 * s, 0, 0.1];
-      pose.rightUpperArm = [-0.4 * s, 0, -0.1];
-      pose.hips = [0, 0.08 * s, 0];
-      pose.spine = [0.06, 0, 0];
-      pose.chest = [0, -0.1 * s, 0];
-      pose.hipsY = HUMAN_HIPS_HEIGHT + 0.025 * (Math.cos(p * 2) - 1);
-      return pose;
+      pose.leftUpperLeg = [-0.38 * s, 0, 0];
+      pose.rightUpperLeg = [0.38 * s, 0, 0];
+      pose.leftLowerLeg = [0.08 + 0.85 * Math.pow(Math.max(0, c), 1.3), 0, 0];
+      pose.rightLowerLeg = [0.08 + 0.85 * Math.pow(Math.max(0, -c), 1.3), 0, 0];
+      pose.leftUpperArm = [0.35 * s, 0, 0.07];
+      pose.rightUpperArm = [-0.35 * s, 0, -0.07];
+      pose.leftLowerArm = [-0.15 - 0.3 * Math.max(0, -s), 0, 0];
+      pose.rightLowerArm = [-0.15 - 0.3 * Math.max(0, s), 0, 0];
+      pose.hips = [0, -0.1 * s, 0];
+      pose.spine = [0.05, 0, 0];
+      pose.chest = [0, 0.12 * s, 0];
+      pose.head = [0, -0.02 * s, 0];
+      pose.hipsY = HUMAN_HIPS_HEIGHT - 0.025 * (1 - Math.cos(p * 2));
+      return flattenFeet(pose);
     }
 
     // 뒤로 걷기: 앞으로 걷기를 시간 역순으로 재생하고 몸을 살짝 뒤로 젖힌다.
     function humanWalkBackwardPose(t) {
       const pose = humanWalkForwardPose(1 - t);
-      pose.spine = [-0.04, 0, 0];
+      pose.spine = [-0.03, 0, 0];
       return pose;
     }
 
@@ -1010,15 +1203,14 @@
       const p = t * Math.PI * 2;
       const s = Math.sin(p);
       const pose = humanBasePose();
-      pose.leftUpperLeg = [0, 0, 0.3 * Math.max(0, s)];
-      pose.rightUpperLeg = [0, 0, 0.25 * Math.max(0, -s)];
-      pose.leftLowerLeg = [0.1 + 0.4 * Math.max(0, s), 0, 0];
-      pose.rightLowerLeg = [0.1 + 0.4 * Math.max(0, -s), 0, 0];
-      pose.leftUpperArm = [0, 0, 0.1 + 0.12 * Math.max(0, s)];
-      pose.rightUpperArm = [0, 0, -0.1 + 0.08 * Math.max(0, -s)];
-      pose.spine = [0, 0, -0.05];
-      pose.hipsY = HUMAN_HIPS_HEIGHT + 0.02 * (Math.cos(p * 2) - 1);
-      return pose;
+      pose.leftUpperLeg = [-0.05, 0, 0.28 * Math.max(0, s)];
+      pose.rightUpperLeg = [-0.05, 0, 0.2 * Math.max(0, -s)];
+      pose.leftLowerLeg = [0.08 + 0.45 * Math.max(0, s), 0, 0];
+      pose.rightLowerLeg = [0.08 + 0.45 * Math.max(0, -s), 0, 0];
+      pose.leftUpperArm = [0.03, 0, 0.07 + 0.1 * Math.max(0, s)];
+      pose.rightUpperArm = [0.03, 0, -0.07 + 0.06 * Math.max(0, -s)];
+      pose.spine = [0, 0, -0.04];
+      return flattenFeet(pose);
     }
 
     function humanWalkRightPose(t) {
@@ -1036,16 +1228,16 @@
       previousControllableRotationY = root.rotation.y;
 
       mixer = new THREE.AnimationMixer(root);
-      actions.idle = mixer.clipAction(buildHumanClip("human_idle", 3, humanIdlePose));
-      actions.walkForward = mixer.clipAction(buildHumanClip("human_walk_fwd", 1, humanWalkForwardPose));
-      actions.walkBackward = mixer.clipAction(buildHumanClip("human_walk_bwd", 1.1, humanWalkBackwardPose));
+      actions.idle = mixer.clipAction(buildHumanClip("human_idle", 3.5, humanIdlePose));
+      actions.walkForward = mixer.clipAction(buildHumanClip("human_walk_fwd", 0.85, humanWalkForwardPose));
+      actions.walkBackward = mixer.clipAction(buildHumanClip("human_walk_bwd", 0.95, humanWalkBackwardPose));
       actions.walkLeft = mixer.clipAction(buildHumanClip("human_walk_left", 0.9, humanWalkLeftPose));
       actions.walkRight = mixer.clipAction(buildHumanClip("human_walk_right", 0.9, humanWalkRightPose));
 
       currentAction = actions.idle;
       currentAction.play();
 
-      modelStatus = "사람 모델 (코드로 생성)";
+      modelStatus = "8등신 남성 모델 (코드로 생성)";
       console.log("코드로 만든 사람 캐릭터 + 애니메이션 5종 준비 완료");
     }
 
@@ -1282,6 +1474,7 @@
       if (appState === "spawn") {
         updateSpawnSequence(delta);
         updateCameraFollow(delta);
+        updateSunLight();
         activeControls.update();
         renderer.render(scene, activeCamera);
         return;
@@ -1290,6 +1483,7 @@
       updateMovement(delta);
       updateTailPhysics(delta);
       updateCameraFollow(delta);
+      updateSunLight();
       updateClickMarker(delta);
       updateDebugHud();
       activeControls.update();
